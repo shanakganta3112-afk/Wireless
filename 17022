@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# AirBridge Mobile (com.airbridge.mobile) — Standalone Linux Mint CLI APK Builder
+# Pipeline: aapt -> javac -> r8.jar (D8) -> aapt -> zipalign -> apksigner
+# Zero Gradle, zero Android Studio, zero Termux.
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$ROOT_DIR"
+
+BUILD_DIR="$ROOT_DIR/build"
+DIST_DIR="$ROOT_DIR/dist"
+KEYSTORE="${KEYSTORE:-$ROOT_DIR/airbridge-debug.keystore}"
+MIN_API=29
+
+find_sdk_root() {
+    for d in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "$HOME/Android/Sdk" "/usr/lib/android-sdk" "/opt/android-sdk"; do
+        if [[ -n "$d" && -d "$d" ]]; then
+            echo "$d"
+            return 0
+        fi
+    done
+    return 1
+}
+
+SDK_ROOT="$(find_sdk_root || true)"
+
+# 1. Locate android.jar (prefer highest API >= 29)
+if [[ -z "${ANDROID_JAR:-}" ]]; then
+    if [[ -n "$SDK_ROOT" && -d "$SDK_ROOT/platforms" ]]; then
+        ANDROID_JAR="$(find "$SDK_ROOT/platforms" -maxdepth 2 -name android.jar 2>/dev/null | sort -V | tail -n 1 || true)"
+    fi
+fi
+if [[ -z "${ANDROID_JAR:-}" || ! -f "$ANDROID_JAR" ]]; then
+    echo "ERROR: android.jar not found. Set ANDROID_JAR=/path/to/android.jar (API 29+)." >&2
+    exit 1
+fi
+
+# 2. Locate r8.jar / d8.jar
+if [[ -z "${R8_JAR:-}" ]]; then
+    for cand in \
+        "$ROOT_DIR/r8.jar" \
+        "/usr/share/java/r8.jar" \
+        "/usr/local/share/java/r8.jar"; do
+        if [[ -f "$cand" ]]; then
+            R8_JAR="$cand"
+            break
+        fi
+    done
+    if [[ -z "${R8_JAR:-}" && -n "$SDK_ROOT" && -d "$SDK_ROOT/build-tools" ]]; then
+        R8_JAR="$(find "$SDK_ROOT/build-tools" -maxdepth 3 \( -name "r8.jar" -o -name "d8.jar" \) 2>/dev/null | sort -V | tail -n 1 || true)"
+    fi
+fi
+if [[ -z "${R8_JAR:-}" || ! -f "$R8_JAR" ]]; then
+    echo "ERROR: r8.jar (or d8.jar) not found. Set R8_JAR=/path/to/r8.jar." >&2
+    exit 1
+fi
+
+# 3. Locate build-tools binaries (aapt, zipalign, apksigner)
+find_bt() {
+    local tool="$1"
+    if command -v "$tool" >/dev/null 2>&1; then
+        command -v "$tool"
+        return 0
+    fi
+    if [[ -n "$SDK_ROOT" && -d "$SDK_ROOT/build-tools" ]]; then
+        local found
+        found="$(find "$SDK_ROOT/build-tools" -maxdepth 2 -name "$tool" -type f -executable 2>/dev/null | sort -V | tail -n 1 || true)"
+        if [[ -n "$found" ]]; then
+            echo "$found"
+            return 0
+        fi
+    fi
+    echo "ERROR: $tool not found in PATH or \$ANDROID_HOME/build-tools." >&2
+    exit 1
+}
+
+AAPT="${AAPT:-$(find_bt aapt)}"
+ZIPALIGN="${ZIPALIGN:-$(find_bt zipalign)}"
+APKSIGNER="${APKSIGNER:-$(find_bt apksigner)}"
+
+echo "==> Using:"
+echo "    ANDROID_JAR = $ANDROID_JAR"
+echo "    R8_JAR      = $R8_JAR"
+echo "    AAPT        = $AAPT"
+echo "    ZIPALIGN    = $ZIPALIGN"
+echo "    APKSIGNER   = $APKSIGNER"
+
+rm -rf "$BUILD_DIR" "$DIST_DIR"
+mkdir -p "$BUILD_DIR/gen" "$BUILD_DIR/obj" "$BUILD_DIR/dex" "$DIST_DIR"
+
+echo "==> [1/6] Generating R.java with aapt..."
+"$AAPT" package -f -m \
+    -J "$BUILD_DIR/gen" \
+    -S "$ROOT_DIR/res" \
+    -M "$ROOT_DIR/AndroidManifest.xml" \
+    -I "$ANDROID_JAR"
+
+echo "==> [2/6] Compiling Java sources with javac..."
+mapfile -t JAVA_FILES < <(find "$ROOT_DIR/src" "$BUILD_DIR/gen" -name "*.java" | sort)
+javac -source 8 -target 8 \
+    -Xlint:-options \
+    -bootclasspath "$ANDROID_JAR" \
+    -classpath "$ANDROID_JAR" \
+    -d "$BUILD_DIR/obj" \
+    "${JAVA_FILES[@]}"
+
+echo "==> [3/6] Translating bytecode to classes.dex with r8.jar (D8)..."
+mapfile -t CLASS_FILES < <(find "$BUILD_DIR/obj" -name "*.class" | sort)
+java -cp "$R8_JAR" com.android.tools.r8.D8 \
+    --release \
+    --min-api "$MIN_API" \
+    --lib "$ANDROID_JAR" \
+    --output "$BUILD_DIR/dex" \
+    "${CLASS_FILES[@]}"
+
+echo "==> [4/6] Packaging resources and classes.dex with aapt..."
+"$AAPT" package -f \
+    -M "$ROOT_DIR/AndroidManifest.xml" \
+    -S "$ROOT_DIR/res" \
+    -I "$ANDROID_JAR" \
+    -F "$BUILD_DIR/unsigned.apk"
+
+(cd "$BUILD_DIR/dex" && "$AAPT" add "$BUILD_DIR/unsigned.apk" classes.dex >/dev/null)
+
+echo "==> [5/6] Aligning APK with zipalign..."
+"$ZIPALIGN" -f -p 4 "$BUILD_DIR/unsigned.apk" "$BUILD_DIR/aligned.apk"
+
+if [[ ! -f "$KEYSTORE" ]]; then
+    echo "==> Creating debug keystore at $KEYSTORE..."
+    keytool -genkeypair -v \
+        -keystore "$KEYSTORE" \
+        -alias airbridge \
+        -keyalg RSA \
+        -keysize 2048 \
+        -validity 10000 \
+        -storepass android \
+        -keypass android \
+        -dname "CN=AirBridge Mobile,O=AirBridge,C=IN" >/dev/null 2>&1
+fi
+
+echo "==> [6/6] Signing and verifying APK with apksigner..."
+"$APKSIGNER" sign \
+    --ks "$KEYSTORE" \
+    --ks-key-alias airbridge \
+    --ks-pass pass:android \
+    --key-pass pass:android \
+    --out "$DIST_DIR/AirBridgeMobile.apk" \
+    "$BUILD_DIR/aligned.apk"
+
+"$APKSIGNER" verify --verbose "$DIST_DIR/AirBridgeMobile.apk"
+
+echo ""
+echo "BUILD SUCCEEDED: $DIST_DIR/AirBridgeMobile.apk"
+ls -lh "$DIST_DIR/AirBridgeMobile.apk"
